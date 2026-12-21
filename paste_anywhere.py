@@ -1,4 +1,5 @@
 import ctypes
+import ctypes.wintypes as wintypes
 import hashlib
 import io
 import os
@@ -17,11 +18,13 @@ import win32gui
 from PIL import Image, ImageGrab
 
 MUTEX_NAME = "Global\\PasteAnywhereMutex"
+ERROR_ALREADY_EXISTS = 183
 MARKER_FORMAT_NAME = "PasteAnywhereMarker"
 MARKER_DATA = b"present"
 CLIPS_DIR = Path(os.environ.get("PASTE_ANYWHERE_DIR", str(Path.home() / "Pictures" / "Clips")))
 STATE_DIR = Path(__file__).parent / "state"
 LOG_FILE = STATE_DIR / "bridge.log"
+PID_FILE = STATE_DIR / "bridge.pid"
 LOG_MAX_BYTES = 512 * 1024
 LOG_KEEP_LINES = 100
 
@@ -399,15 +402,56 @@ def create_message_window():
     return hwnd
 
 
+def _kernel32():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
+def acquire_single_instance(mutex_name=MUTEX_NAME, pid_file=PID_FILE):
+    """Acquire a Windows named mutex and record the active PID.
+
+    Returns the mutex handle if this process is the sole owner, or None if another
+    instance already holds the mutex (or mutex creation failed).
+    """
+    k32 = _kernel32()
+    handle = k32.CreateMutexW(None, False, mutex_name)
+    last_error = ctypes.get_last_error()
+    if not handle:
+        log(f"acquire_single_instance: CreateMutexW failed (err={last_error})")
+        return None
+    if last_error == ERROR_ALREADY_EXISTS:
+        k32.CloseHandle(handle)
+        return None
+    try:
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError as e:
+        log(f"acquire_single_instance: failed to write pid file: {e}")
+    return handle
+
+
+def release_single_instance(handle, pid_file=PID_FILE):
+    if handle:
+        try:
+            _kernel32().CloseHandle(handle)
+        except Exception:
+            pass
+    try:
+        if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            pid_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def main():
     global marker_format_id
 
-    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX_NAME)
-    last_error = ctypes.windll.kernel32.GetLastError()
-    if last_error == 183:
-        return
+    mutex = acquire_single_instance()
     if not mutex:
-        log("main: failed to create mutex, exiting")
         return
 
     try:
@@ -427,6 +471,8 @@ def main():
         win32gui.PumpMessages()
     except Exception:
         log(f"main: unhandled exception, exiting:\n{traceback.format_exc()}")
+    finally:
+        release_single_instance(mutex)
 
 
 if __name__ == "__main__":
