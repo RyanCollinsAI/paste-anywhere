@@ -39,7 +39,7 @@ MIRROR_MIN_BYTES_PER_SECOND = 20_000
 MIRROR_CHECK_SECONDS = 60
 MIRROR_GIVE_UP_SECONDS = 86400
 
-BATCH_KEY = os.environ.get("PASTE_ANYWHERE_BATCH_KEY", "win+shift+a")
+BATCH_KEY = os.environ.get("PASTE_ANYWHERE_BATCH_KEY", "win+shift+d")
 BATCH_GAP_SECONDS = 120
 BATCH_HOTKEY_ID = 1
 
@@ -532,11 +532,11 @@ def handle_batch_key(hwnd):
 
 
 def parse_hotkey(text):
-    """'win+shift+a' -> (modifiers, virtual key code)"""
+    """'win+shift+d' -> (modifiers, virtual key code)"""
     mods = {"alt": 1, "ctrl": 2, "shift": 4, "win": 8}
     *names, key = text.lower().split("+")
     if len(key) != 1 or not key.isalnum() or not names:
-        raise ValueError(f"bad hotkey {text!r}, expected something like win+shift+a")
+        raise ValueError(f"bad hotkey {text!r}, expected something like win+shift+d")
     return sum(mods[n] for n in set(names)), ord(key.upper())
 
 

@@ -34,7 +34,7 @@ The bridge only reacts to pure image copies: a screenshot, or Copy Image in a br
 
 ### Paste several screenshots at once
 
-Take a few snips, then press Win+Shift+A.
+Take a few snips, then press Win+Shift+D.
 The whole run is now on the clipboard: a terminal gets all the paths on one line, and Slack or Explorer gets all the files.
 A run is the newest group of clips taken less than two minutes apart.
 
@@ -79,7 +79,7 @@ The default is `Pictures\Clips`.
 | `PASTE_ANYWHERE_MAX_AGE_DAYS` | `30` | Deletes clips older than this many days. The purge runs after a capture, at most once per hour; an idle bridge purges nothing until the next capture. `0` disables. |
 | `PASTE_ANYWHERE_MAX_TOTAL_MB` | `2048` | Deletes the oldest clips once the folder passes this size. Same purge timing as above. `0` disables. |
 | `PASTE_ANYWHERE_MAX_EDGE` | `2576` | Downscales the saved file proportionally if either edge exceeds this many pixels. 2576 is the most a high-resolution Claude model reads; use `1568` for smaller files. Image paste (Word, Paint) always gets the full size. `0` disables. |
-| `PASTE_ANYWHERE_BATCH_KEY` | `win+shift+a` | The key that collects the last run of clips. Modifiers plus one letter or digit. Empty disables. |
+| `PASTE_ANYWHERE_BATCH_KEY` | `win+shift+d` | The key that collects the last run of clips. Modifiers plus one letter or digit. Empty disables. |
 | `PASTE_ANYWHERE_MIRROR` | unset | A folder on another machine as `host:folder`, for example `mybox:Pictures/Clips/`. Each clip is also copied there over `sftp`. Unset disables. |
 
 ### Agents on another machine

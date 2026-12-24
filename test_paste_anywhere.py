@@ -82,7 +82,7 @@ def test_last_batch_stops_at_the_first_long_gap():
 
 
 def test_hotkey():
-    assert pa.parse_hotkey("win+shift+a") == (12, ord("A"))
+    assert pa.parse_hotkey("win+shift+d") == (12, ord("D"))
     for bad in ("a", "ctrl+f12", ""):
         with pytest.raises(ValueError):
             pa.parse_hotkey(bad)
