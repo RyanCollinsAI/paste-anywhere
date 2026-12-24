@@ -1,7 +1,13 @@
+"""End-to-end check on the real clipboard, with its own temporary clips folder.
+
+Stop the installed task first (Stop-ScheduledTask PasteAnywhere): only one bridge
+can run at a time. The clipboard is put back at the end.
+"""
 import io
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -9,294 +15,160 @@ import win32clipboard
 import win32con
 from PIL import Image
 
-from paste_anywhere import CLIPS_DIR, LOG_FILE, purge_old_clips
+from paste_anywhere import build_hdrop
 
 SCRIPT_DIR = Path(__file__).parent
-BRIDGE_SCRIPT = SCRIPT_DIR / "paste_anywhere.py"
-
 CREATE_NO_WINDOW = 0x08000000
+PNG = win32clipboard.RegisterClipboardFormat("PNG")
+HTML = win32clipboard.RegisterClipboardFormat("HTML Format")
+MARKER = win32clipboard.RegisterClipboardFormat("PasteAnywhereMarker")
+OFFICE = win32clipboard.RegisterClipboardFormat("Object Descriptor")
+TEXT = win32con.CF_UNICODETEXT
+DIB = win32con.CF_DIB
+HDROP = win32con.CF_HDROP
 
 results = []
 
 
-def check(name, condition):
-    status = "PASS" if condition else "FAIL"
-    print(f"[{status}] {name}")
-    results.append(condition)
-    return condition
+def check(name, ok):
+    print(f"[{'PASS' if ok else 'FAIL'}] {name}")
+    results.append(ok)
 
 
-def image_to_dib(img):
+def with_clipboard(fn):
+    for _ in range(100):
+        try:
+            win32clipboard.OpenClipboard()
+        except Exception:
+            time.sleep(0.02)
+            continue
+        try:
+            return fn()
+        finally:
+            win32clipboard.CloseClipboard()
+    raise RuntimeError("clipboard is busy")
+
+
+def put(formats):
+    def write():
+        win32clipboard.EmptyClipboard()
+        for fmt, data in formats.items():
+            win32clipboard.SetClipboardData(fmt, data)
+
+    with_clipboard(write)
+
+
+def read():
+    def grab():
+        found, fmt = {}, win32clipboard.EnumClipboardFormats(0)
+        while fmt:
+            try:
+                found[fmt] = win32clipboard.GetClipboardData(fmt)
+            except Exception:
+                found[fmt] = None
+            fmt = win32clipboard.EnumClipboardFormats(fmt)
+        return found
+
+    return with_clipboard(grab)
+
+
+def wait_published(seconds=10):
+    """The clipboard once the bridge has re-set it, or None."""
+    end = time.time() + seconds
+    while time.time() < end:
+        if with_clipboard(lambda: win32clipboard.IsClipboardFormatAvailable(MARKER)):
+            return read()
+        time.sleep(0.01)
+    return None
+
+
+def dib(size, color):
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, "BMP")
+    Image.new("RGB", size, color).save(buf, "BMP")
     return buf.getvalue()[14:]
 
 
-def open_clipboard_with_retry(attempts=10, delay=0.1):
-    for _ in range(attempts):
-        try:
-            win32clipboard.OpenClipboard()
-            return True
-        except Exception:
-            time.sleep(delay)
-    return False
+def run(clips):
+    def files():
+        return sorted(clips.glob("clip_*.png"))
 
+    red = dib((200, 100), (255, 0, 0))
+    put({DIB: red})
+    got = wait_published()
+    check("a screenshot is published as image, PNG, file and path", bool(got) and {DIB, PNG, HDROP, TEXT} <= set(got))
+    if not got:
+        return
+    path = Path(got[TEXT])
+    check("the path exists and has no backslash", path.exists() and "\\" not in got[TEXT])
+    check("the file is the screenshot", Image.open(path).size == (200, 100))
+    check("the image on the clipboard is untouched", got[DIB] == red)
 
-def set_test_bitmap():
-    img = Image.new("RGB", (200, 100), (255, 0, 0))
-    dib = image_to_dib(img)
-    if not open_clipboard_with_retry():
-        raise RuntimeError("could not open clipboard to set test bitmap")
-    try:
-        win32clipboard.EmptyClipboard()
-        win32clipboard.SetClipboardData(win32con.CF_DIB, dib)
-    finally:
-        win32clipboard.CloseClipboard()
+    seq = win32clipboard.GetClipboardSequenceNumber()
+    time.sleep(1)
+    check("the bridge does not react to its own write", win32clipboard.GetClipboardSequenceNumber() == seq)
 
+    put({DIB: red})
+    again = wait_published()
+    check("the same image again pastes the same file", bool(again) and again[TEXT] == got[TEXT] and len(files()) == 1)
 
-def set_plain_text(text):
-    if not open_clipboard_with_retry():
-        raise RuntimeError("could not open clipboard to set text")
-    try:
-        win32clipboard.EmptyClipboard()
-        win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
-    finally:
-        win32clipboard.CloseClipboard()
+    # Snipping Tool writes the clipboard twice for one snip.
+    blue = dib((3840, 2160), (0, 0, 255))
+    put({DIB: blue})
+    time.sleep(0.05)
+    put({DIB: blue})
+    got = wait_published()
+    time.sleep(0.5)
+    check("a double write leaves one file and a working paste", bool(got) and len(files()) == 2)
+    check("the file is downscaled to 2576", bool(got) and Image.open(got[TEXT]).size == (2576, 1449))
+    check("the image on the clipboard keeps its full size", bool(got) and got[DIB] == blue)
+    check("no downscaled PNG is offered to image apps", bool(got) and PNG not in got)
 
+    html = b"Version:0.9\r\n<img src='https://example.com/x.png'>\0"
+    put({DIB: dib((60, 60), (0, 255, 0)), HTML: html})
+    got = wait_published()
+    check("an image copied in a browser is published, HTML kept", bool(got) and got.get(HTML, b"").startswith(html[:-1]))
 
-def get_seq_number():
-    import ctypes
+    for name, formats in {
+        "plain text": {TEXT: "smoke test"},
+        "an image with text": {DIB: dib((61, 60), (9, 9, 9)), TEXT: "cells"},
+        "an Office object": {DIB: dib((62, 60), (9, 9, 9)), OFFICE: b"x"},
+    }.items():
+        put(formats)
+        check(f"{name} is left alone", wait_published(1) is None)
 
-    return ctypes.windll.user32.GetClipboardSequenceNumber()
-
-
-def read_clipboard_text():
-    if not open_clipboard_with_retry():
-        raise RuntimeError("could not open clipboard to read text")
-    try:
-        return win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
-    finally:
-        win32clipboard.CloseClipboard()
-
-
-def set_test_bitmap_sized(w, h, color=(0, 255, 0)):
-    img = Image.new("RGB", (w, h), color)
-    dib = image_to_dib(img)
-    if not open_clipboard_with_retry():
-        raise RuntimeError("could not open clipboard to set test bitmap")
-    try:
-        win32clipboard.EmptyClipboard()
-        win32clipboard.SetClipboardData(win32con.CF_DIB, dib)
-    finally:
-        win32clipboard.CloseClipboard()
-
-
-def list_clip_files():
-    if not CLIPS_DIR.exists():
-        return set()
-    return set(CLIPS_DIR.glob("clip_*.png"))
-
-
-def read_log_tail(n=30):
-    if not LOG_FILE.exists():
-        return []
-    with open(LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
-        lines = f.readlines()
-    return lines[-n:]
-
-
-def test_duplicate_guard():
-    # Use a bitmap distinct from every other test's bitmap (color+size), since the
-    # bridge's recent-hash dedup persists for the life of the bridge process and
-    # would otherwise treat this as a duplicate of an earlier, unrelated test.
-    before = list_clip_files()
-    set_test_bitmap_sized(200, 100, (0, 0, 255))
-    time.sleep(2.5)
-    set_test_bitmap_sized(200, 100, (0, 0, 255))
-    time.sleep(2.5)
-    after = list_clip_files()
-    new_files = after - before
-    check(
-        "duplicate guard: exactly one clip file created from two identical captures",
-        len(new_files) == 1,
-    )
-
-    tail = read_log_tail(30)
-    logged_duplicate = any("duplicate clip, skipped" in line for line in tail)
-    check("duplicate guard: second capture logged as duplicate", logged_duplicate)
-
-    for f in new_files:
-        f.unlink(missing_ok=True)
-
-
-def test_downscale():
-    before = list_clip_files()
-    set_test_bitmap_sized(3000, 400)
-
-    deadline = time.time() + 10
-    new_file = None
-    while time.time() < deadline:
-        time.sleep(0.3)
-        after = list_clip_files()
-        diff = after - before
-        if diff:
-            new_file = next(iter(diff))
-            break
-
-    check("downscale: bridge created a clip for the oversized bitmap", new_file is not None)
-
-    if new_file is not None:
-        time.sleep(0.3)
-        try:
-            with Image.open(new_file) as img:
-                img.load()
-                long_edge = max(img.size)
-                check("downscale: saved PNG long edge is 1568", long_edge == 1568)
-        except Exception as e:
-            check(f"downscale: saved PNG long edge is 1568 (error: {e})", False)
-        new_file.unlink(missing_ok=True)
-
-
-def test_duplicate_guard_oversized():
-    # Coverage gap that let the pre/post-downscale hash mismatch through: an
-    # oversized capture gets downscaled before saving, so the duplicate guard
-    # must hash the same (post-downscale) bytes it later writes to the
-    # clipboard, or a replay of an already-processed oversized image never
-    # matches and gets reprocessed.
-    before = list_clip_files()
-    set_test_bitmap_sized(3000, 400, (255, 0, 255))
-    time.sleep(3)
-    set_test_bitmap_sized(3000, 400, (255, 0, 255))
-    time.sleep(3)
-    after = list_clip_files()
-    new_files = after - before
-    check(
-        "duplicate guard: exactly one clip file created from two identical oversized captures",
-        len(new_files) == 1,
-    )
-
-    tail = read_log_tail(30)
-    logged_duplicate = any("duplicate clip, skipped" in line for line in tail)
-    check("duplicate guard: second oversized capture logged as duplicate", logged_duplicate)
-
-    for f in new_files:
-        f.unlink(missing_ok=True)
-
-
-def test_purge_old_clips():
-    CLIPS_DIR.mkdir(parents=True, exist_ok=True)
-    fake = CLIPS_DIR / "clip_19990101_000000.png"
-    Image.new("RGB", (10, 10)).save(fake, "PNG")
-    old_time = time.time() - (40 * 86400)
-    os.utime(fake, (old_time, old_time))
-
-    os.environ["PASTE_ANYWHERE_MAX_AGE_DAYS"] = "30"
-    os.environ["PASTE_ANYWHERE_MAX_TOTAL_MB"] = "0"
-    try:
-        purge_old_clips()
-    finally:
-        del os.environ["PASTE_ANYWHERE_MAX_AGE_DAYS"]
-        del os.environ["PASTE_ANYWHERE_MAX_TOTAL_MB"]
-
-    check("purge: old clip file removed by age cap", not fake.exists())
-    fake.unlink(missing_ok=True)
+    count = len(files())
+    for i in range(10):
+        put({DIB: dib((300, 200 + i), (i, i, i))})
+        time.sleep(0.15)
+    got = wait_published()
+    time.sleep(0.5)
+    check("ten fast copies give ten files", len(files()) == count + 10)
+    check("the last of them is the one on the clipboard", bool(got) and Image.open(got[TEXT]).size == (300, 209))
 
 
 def main():
-    proc = subprocess.Popen(
-        [sys.executable, str(BRIDGE_SCRIPT)],
-        creationflags=CREATE_NO_WINDOW,
-    )
-    time.sleep(2)
-
-    if proc.poll() is not None:
-        print(
-            "[FAIL] bridge exited at startup - is a production instance already "
-            "running holding the mutex?"
+    saved = read()
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "PASTE_ANYWHERE_DIR": tmp, "PASTE_ANYWHERE_MIRROR": "", "PASTE_ANYWHERE_BATCH_KEY": ""}
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPT_DIR / "paste_anywhere.py")], env=env, creationflags=CREATE_NO_WINDOW
         )
-        sys.exit(1)
-
-    try:
-        marker_id = win32clipboard.RegisterClipboardFormat("PasteAnywhereMarker")
-
-        set_test_bitmap()
-
-        deadline = time.time() + 10
-        triggered = False
-        while time.time() < deadline:
-            time.sleep(0.3)
-            if not open_clipboard_with_retry():
-                continue
-            try:
-                has_hdrop = win32clipboard.IsClipboardFormatAvailable(win32con.CF_HDROP)
-                has_text = win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT)
-                has_marker = win32clipboard.IsClipboardFormatAvailable(marker_id)
-                has_dib = win32clipboard.IsClipboardFormatAvailable(win32con.CF_DIB)
-            finally:
-                win32clipboard.CloseClipboard()
-            if has_hdrop and has_text and has_marker and has_dib:
-                triggered = True
-                break
-
-        check("bridge triggered and set CF_HDROP + CF_UNICODETEXT + marker + CF_DIB", triggered)
-
-        if not triggered:
-            print("[FAIL] bridge did not trigger - skipping checks that depend on it")
-        else:
-            path_str = read_clipboard_text()
-            saved_path = Path(path_str)
-            check("clipboard text is a real file path", saved_path.exists())
-            check("clipboard text has no backslash", "\\" not in path_str)
-            if saved_path.exists():
-                try:
-                    with Image.open(saved_path) as img:
-                        img.load()
-                        check(
-                            "saved file is a valid 200x100 PNG",
-                            img.format == "PNG" and img.size == (200, 100),
-                        )
-                except Exception as e:
-                    check(f"saved file is a valid 200x100 PNG (error: {e})", False)
-
-            seq1 = get_seq_number()
-            time.sleep(3)
-            seq2 = get_seq_number()
-            check("loop prevention: clipboard sequence number unchanged after re-set", seq1 == seq2)
-            saved_path.unlink(missing_ok=True)
-
-        test_text = "smoke-test-plain-text-no-touch"
-        set_plain_text(test_text)
-        time.sleep(2)
-        if not open_clipboard_with_retry():
-            check("negative test: could open clipboard to verify", False)
-        else:
-            try:
-                has_hdrop_after = win32clipboard.IsClipboardFormatAvailable(win32con.CF_HDROP)
-                text_after = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
-            finally:
-                win32clipboard.CloseClipboard()
-            check("negative test: bridge did not add CF_HDROP to plain text", not has_hdrop_after)
-            check("negative test: plain text unchanged", text_after == test_text)
-
-        test_duplicate_guard()
-        test_downscale()
-        test_duplicate_guard_oversized()
-
-    finally:
-        proc.terminate()
         try:
-            proc.wait(timeout=5)
-        except Exception:
+            time.sleep(1.5)
+            if proc.poll() is not None:
+                print("[FAIL] the bridge exited at once. Is the installed one still running?")
+                sys.exit(1)
+            run(Path(tmp))
+        finally:
             proc.kill()
-
-    test_purge_old_clips()
-
-    if all(results):
-        print("ALL CHECKS PASSED")
-        sys.exit(0)
-    else:
-        print("SOME CHECKS FAILED")
-        sys.exit(1)
+            proc.wait()
+            # Handles (CF_BITMAP and the like) are skipped, Windows derives them again from CF_DIB.
+            restore = {f: d for f, d in saved.items() if isinstance(d, (bytes, str))}
+            if saved.get(HDROP):
+                restore[HDROP] = build_hdrop(saved[HDROP])
+            put(restore)
+    print("ALL CHECKS PASSED" if all(results) else "SOME CHECKS FAILED")
+    sys.exit(0 if results and all(results) else 1)
 
 
 if __name__ == "__main__":

@@ -3,19 +3,20 @@ import ctypes.wintypes as wintypes
 import hashlib
 import io
 import os
+import queue
 import struct
 import subprocess
 import threading
 import time
 import traceback
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime
 from pathlib import Path
 
 import win32clipboard
 import win32con
 import win32gui
-from PIL import Image, ImageGrab
+from PIL import BmpImagePlugin, Image
 
 MUTEX_NAME = "Global\\PasteAnywhereMutex"
 ERROR_ALREADY_EXISTS = 183
@@ -28,12 +29,22 @@ PID_FILE = STATE_DIR / "bridge.pid"
 LOG_MAX_BYTES = 512 * 1024
 LOG_KEEP_LINES = 100
 
-MAX_EDGE_DEFAULT = 1568
+MAX_EDGE_DEFAULT = 2576
 MAX_AGE_DAYS_DEFAULT = 30
 MAX_TOTAL_MB_DEFAULT = 2048
 
 MIRROR_DEST = os.environ.get("PASTE_ANYWHERE_MIRROR", "")
 MIRROR_TIMEOUT_SECONDS = 30
+MIRROR_MIN_BYTES_PER_SECOND = 20_000
+MIRROR_CHECK_SECONDS = 60
+MIRROR_GIVE_UP_SECONDS = 86400
+
+BATCH_KEY = os.environ.get("PASTE_ANYWHERE_BATCH_KEY", "win+shift+a")
+BATCH_GAP_SECONDS = 120
+BATCH_HOTKEY_ID = 1
+
+WM_HOTKEY = 0x0312
+WM_CLIPBOARDUPDATE = 0x031D
 
 marker_format_id = None
 
@@ -41,8 +52,17 @@ TRIM_INTERVAL_SECONDS = 3600
 _last_trim_time = 0.0
 _purge_lock = threading.Lock()
 
-RECENT_HASH_COUNT = 5
-_recent_hashes = deque(maxlen=RECENT_HASH_COUNT)
+# image hash -> file already saved for it
+RECENT_CLIP_COUNT = 20
+_recent_clips = OrderedDict()
+
+# If another program keeps replacing our clipboard with the bare image, give up
+# after this many publishes of one image instead of fighting it forever.
+MAX_REPUBLISH = 4
+REPUBLISH_WINDOW_SECONDS = 5
+_publishes = deque(maxlen=MAX_REPUBLISH)
+
+_mirror_queue = queue.Queue()
 
 
 def log(msg):
@@ -177,10 +197,12 @@ def next_clip_path():
         n += 1
 
 
-def image_to_dib(img):
+def encode_png(img):
+    # Level 2 is up to 15x faster than optimize=True for a slightly larger file.
+    # Encoding is most of the wait between the snip and a working paste.
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, "BMP")
-    return buf.getvalue()[14:]
+    img.save(buf, "PNG", compress_level=2)
+    return buf.getvalue()
 
 
 def maybe_downscale(img):
@@ -192,38 +214,138 @@ def maybe_downscale(img):
         return img
     scale = max_edge / float(max(w, h))
     new_size = (max(1, round(w * scale)), max(1, round(h * scale)))
-    return img.resize(new_size, Image.LANCZOS)
+    if img.mode not in ("RGB", "RGBA"):
+        img = img.convert("RGBA")
+    return img.resize(new_size, Image.HAMMING)
 
 
-def build_hdrop(path_str):
+def build_hdrop(paths):
     header = struct.pack("Iiiii", 20, 0, 0, 0, 1)
-    files_bytes = (path_str + "\0\0").encode("utf-16-le")
-    return header + files_bytes
+    return header + ("\0".join(str(p) for p in paths) + "\0\0").encode("utf-16-le")
 
 
-def mirror_clip(path):
-    # CREATE_NO_WINDOW: the bridge runs under pythonw with no console, so a
-    # console child like scp would otherwise pop a visible window.
-    try:
-        result = subprocess.run(
-            ["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", str(path), MIRROR_DEST],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            timeout=MIRROR_TIMEOUT_SECONDS,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+class MirrorLink:
+    """One sftp session kept open, because connecting costs seconds and a copy does not."""
+
+    def __init__(self, dest):
+        self.host, _, folder = dest.partition(":")
+        self.folder = folder.rstrip("/") or "."
+        self.proc = None
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def close(self):
+        if self.proc is not None:
+            self.proc.kill()
+            self.proc.wait()
+            self.proc = None
+
+    def _run(self, commands, size=0):
+        """Run sftp commands and return once the last one has finished.
+
+        Windows sftp holds its stdout back until it exits, but not its stderr. So the
+        batch ends with a delete of a name that cannot exist, and the error naming it
+        is the receipt. sftp -b exits on the first failed command, so a failure shows
+        up as end of output instead.
+        """
+        # CREATE_NO_WINDOW: the bridge runs under pythonw with no console, so a
+        # console child would otherwise pop a visible window.
+        if not self.alive():
+            self.close()
+            self.proc = subprocess.Popen(
+                ["sftp", "-b", "-", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                 "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", self.host],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        receipt = f"paste-anywhere-receipt-{time.monotonic_ns()}"
+        watchdog = threading.Timer(MIRROR_TIMEOUT_SECONDS + size / MIRROR_MIN_BYTES_PER_SECOND, self.proc.kill)
+        watchdog.start()
+        said = deque(maxlen=3)
+        try:
+            self.proc.stdin.write("".join(c + "\n" for c in [*commands, f"-rm {receipt}"]))
+            self.proc.stdin.flush()
+            for line in self.proc.stderr:
+                if receipt in line:
+                    return
+                if line.strip():
+                    said.append(line.strip())
+        except OSError as e:
+            said.append(str(e))
+        finally:
+            watchdog.cancel()
+        self.close()
+        raise ConnectionError(" / ".join(said) or "the connection closed or timed out")
+
+    def connect(self):
+        self._run([])
+
+    def copy(self, path):
+        # Copy to a temporary name, then rename, so an agent never opens half a file.
+        final = f"{self.folder}/{path.name}"
+        self._run(
+            [f'put "{path.as_posix()}" "{final}.part"', f'-rm "{final}"', f'rename "{final}.part" "{final}"'],
+            path.stat().st_size,
         )
-    except Exception as e:
-        log(f"mirror_clip: failed to copy {path.name} to {MIRROR_DEST}: {e}")
-        return
-    if result.returncode != 0:
-        err = result.stderr.decode("utf-8", errors="replace").strip()
-        log(f"mirror_clip: failed to copy {path.name} to {MIRROR_DEST}: {err}")
-        return
-    log(f"mirror_clip: copied {path.name} to {MIRROR_DEST}")
 
 
-def open_clipboard_with_retry(hwnd=None, attempts=10, delay=0.1):
+def send_newest(link, pending):
+    """Copy the newest waiting clip. On failure it goes behind the others, so one
+    clip that cannot be copied does not hold up the rest. Returns True, or the error text.
+
+    `pending` holds (path, time queued), newest last.
+    """
+    path, queued = pending.pop()
+    start = time.perf_counter()
+    try:
+        link.copy(path)
+    except OSError as e:
+        if not path.exists():
+            return True
+        if time.time() - queued > MIRROR_GIVE_UP_SECONDS:
+            log(f"mirror: failed to copy {path.name} for a day, gave up: {e}")
+            return True
+        pending.appendleft((path, queued))
+        return str(e)
+    log(f"mirror: copied {path.name} to {MIRROR_DEST} ({elapsed_ms(start)} ms)")
+    return True
+
+
+def mirror_worker():
+    link = MirrorLink(MIRROR_DEST)
+    pending = deque()
+    delay = 0
+    while True:
+        if not pending and not link.alive():
+            try:
+                link.connect()
+            except OSError:
+                pass  # offline; reported below if a clip has to wait
+        try:
+            pending.append((_mirror_queue.get(timeout=delay if pending else MIRROR_CHECK_SECONDS), time.time()))
+        except queue.Empty:
+            if not pending:
+                continue
+        result = send_newest(link, pending)
+        if result is True:
+            delay = 0
+            continue
+        if delay == 0:
+            log(f"mirror: failed to copy to {MIRROR_DEST}, will keep trying: {result}")
+        delay = min(60, max(5, delay * 2))
+
+
+def elapsed_ms(start):
+    return round((time.perf_counter() - start) * 1000)
+
+
+def open_clipboard_with_retry(hwnd=None, attempts=100, delay=0.01):
     for i in range(attempts):
         try:
             win32clipboard.OpenClipboard(hwnd)
@@ -233,146 +355,214 @@ def open_clipboard_with_retry(hwnd=None, attempts=10, delay=0.1):
     return False
 
 
-def is_pure_bitmap_clip():
-    has_bitmap = win32clipboard.IsClipboardFormatAvailable(
-        win32con.CF_DIB
-    ) or win32clipboard.IsClipboardFormatAvailable(win32con.CF_BITMAP)
-    if not has_bitmap:
-        return False
-    blockers = [
-        win32con.CF_UNICODETEXT,
-        win32con.CF_TEXT,
-        win32con.CF_HDROP,
-    ]
-    for fmt in blockers:
-        if win32clipboard.IsClipboardFormatAvailable(fmt):
-            return False
-    for name in ("HTML Format", "Rich Text Format"):
-        fmt_id = win32clipboard.RegisterClipboardFormat(name)
-        if win32clipboard.IsClipboardFormatAvailable(fmt_id):
-            return False
-    return True
+def has_format(fmt):
+    if isinstance(fmt, str):
+        fmt = win32clipboard.RegisterClipboardFormat(fmt)
+    return bool(win32clipboard.IsClipboardFormatAvailable(fmt))
 
 
-def handle_clip():
-    if not open_clipboard_with_retry():
-        log("handle_clip: could not open clipboard to check marker")
+# Text or a file: not a screenshot. The named ones are Office objects, which would
+# lose their editable form, and the flags a password manager sets to be left alone.
+BLOCKERS = (
+    win32con.CF_UNICODETEXT,
+    win32con.CF_TEXT,
+    win32con.CF_HDROP,
+    "Rich Text Format",
+    "Object Descriptor",
+    "Embed Source",
+    "Art::GVML ClipFormat",
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "Clipboard Viewer Ignore",
+)
+
+
+def read_image_clip():
+    """Read the clipboard's image formats, or None if this is not a pure image copy.
+
+    The clipboard must be open. "HTML Format" is allowed: a browser's Copy Image
+    sets it next to the picture, with no text.
+    """
+    if has_format(marker_format_id) or any(has_format(f) for f in BLOCKERS):
+        return None
+    if not (has_format(win32con.CF_DIB) or has_format(win32con.CF_BITMAP)):
+        return None
+    clip = {win32con.CF_DIB: win32clipboard.GetClipboardData(win32con.CF_DIB)}
+    for name in ("PNG", "HTML Format"):
+        if has_format(name):
+            fmt = win32clipboard.RegisterClipboardFormat(name)
+            clip[fmt] = win32clipboard.GetClipboardData(fmt)
+    return clip
+
+
+def clip_to_png(clip):
+    """PNG bytes for the saved file, no larger than the edge limit."""
+    png = clip.get(win32clipboard.RegisterClipboardFormat("PNG"))
+    if png:
+        img = Image.open(io.BytesIO(png))
+    else:
+        img = BmpImagePlugin.DibImageFile(io.BytesIO(clip[win32con.CF_DIB]))
+    small = maybe_downscale(img)
+    if png and small is img:
+        return png
+    return encode_png(small)
+
+
+def png_size(png_bytes):
+    return Image.open(io.BytesIO(png_bytes)).size
+
+
+def save_clip(png_bytes):
+    path = next_clip_path()
+    part = path.with_suffix(".part")
+    part.write_bytes(png_bytes)
+    part.replace(path)
+    return path
+
+
+def remember_clip(digest, path):
+    _recent_clips[digest] = path
+    _recent_clips.move_to_end(digest)
+    while len(_recent_clips) > RECENT_CLIP_COUNT:
+        _recent_clips.popitem(last=False)
+
+
+def being_fought(digest):
+    now = time.monotonic()
+    _publishes.append((digest, now))
+    return len(_publishes) == MAX_REPUBLISH and all(
+        d == digest and now - t < REPUBLISH_WINDOW_SECONDS for d, t in _publishes
+    )
+
+
+def set_clipboard(formats):
+    """Replace the clipboard. It must be open."""
+    win32clipboard.EmptyClipboard()
+    win32clipboard.SetClipboardData(marker_format_id, MARKER_DATA)
+    for fmt, data in formats.items():
+        win32clipboard.SetClipboardData(fmt, data)
+
+
+def path_text(paths):
+    # Forward slashes: some terminal apps unescape a paste, so C:\Users\ryan...
+    # arrives with a line break where \r was. One line: a newline would submit a
+    # terminal prompt.
+    texts = [p.as_posix() for p in paths]
+    if len(texts) == 1:
+        return texts[0]
+    return " ".join(f'"{t}"' if " " in t else t for t in texts)
+
+
+def handle_clip(hwnd):
+    start = time.perf_counter()
+    if not open_clipboard_with_retry(hwnd):
+        log("handle_clip: failed to open the clipboard to read it")
         return
     try:
-        has_marker = win32clipboard.IsClipboardFormatAvailable(marker_format_id)
-        if has_marker:
-            return
-        if not is_pure_bitmap_clip():
-            return
+        clip = read_image_clip()
         seq_before = ctypes.windll.user32.GetClipboardSequenceNumber()
     finally:
-        try:
-            win32clipboard.CloseClipboard()
-        except Exception:
-            pass
-
-    img = ImageGrab.grabclipboard()
-    if img is None or isinstance(img, list):
-        log("handle_clip: grabclipboard returned None or file list, skipping")
+        win32clipboard.CloseClipboard()
+    if clip is None:
         return
 
-    img = maybe_downscale(img)
-
-    try:
-        capture_hash = hashlib.sha256(image_to_dib(img)).digest()
-    except Exception as e:
-        log(f"handle_clip: failed to hash capture: {e}")
-        return
-
-    if capture_hash in _recent_hashes:
-        log("handle_clip: duplicate clip, skipped")
-        return
-
-    try:
-        out_path = next_clip_path()
-        img.save(out_path, "PNG", optimize=True)
-    except Exception as e:
-        log(f"handle_clip: failed to save PNG: {e}")
-        return
-
-    verify_ok = False
-    verify_err = None
-    for attempt in range(3):
-        try:
-            with Image.open(out_path) as verify_img:
-                verify_img.load()
-            verify_ok = True
-            break
-        except Exception as e:
-            verify_err = e
-            if attempt < 2:
-                time.sleep(0.2)
-    if not verify_ok:
-        log(f"handle_clip: integrity check failed for {out_path}: {verify_err}")
-        out_path.unlink(missing_ok=True)
-        return
-
-    try:
-        png_bytes = out_path.read_bytes()
-        dib_bytes = image_to_dib(img)
-        path_str = str(out_path)
-        # The pasted text uses forward slashes. Some terminal apps unescape a
-        # paste, so C:\Users\ryan... arrives with a line break where \r was.
-        text_path = out_path.as_posix()
-        hdrop_bytes = build_hdrop(path_str)
-        png_format_id = win32clipboard.RegisterClipboardFormat("PNG")
-    except Exception as e:
-        log(f"handle_clip: failed to build clipboard payloads: {e}")
-        out_path.unlink(missing_ok=True)
-        return
-
-    if not open_clipboard_with_retry():
-        log("handle_clip: could not open clipboard to re-set data")
-        out_path.unlink(missing_ok=True)
-        return
-
-    seq_now = ctypes.windll.user32.GetClipboardSequenceNumber()
-    if seq_now != seq_before:
-        log(f"handle_clip: clipboard changed during processing, kept {out_path}, skipped clipboard re-set")
-        try:
-            win32clipboard.CloseClipboard()
-        except Exception:
-            pass
-        return
-
-    reset_ok = False
-    try:
-        win32clipboard.EmptyClipboard()
-        win32clipboard.SetClipboardData(marker_format_id, MARKER_DATA)
-        win32clipboard.SetClipboardData(win32con.CF_DIB, dib_bytes)
-        win32clipboard.SetClipboardData(png_format_id, png_bytes)
-        win32clipboard.SetClipboardData(win32con.CF_HDROP, hdrop_bytes)
-        win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text_path)
-        log(f"handle_clip: saved and re-set clipboard for {out_path}")
-        reset_ok = True
-    except Exception as e:
-        log(f"handle_clip: failed to set clipboard data (possible race): {e}")
-    finally:
-        try:
-            win32clipboard.CloseClipboard()
-        except Exception:
-            pass
-
-    if reset_ok:
-        _recent_hashes.append(capture_hash)
-        if MIRROR_DEST:
-            threading.Thread(target=mirror_clip, args=(out_path,), daemon=True).start()
-        maybe_trim_log()
+    digest = hashlib.sha256(clip[win32con.CF_DIB]).digest()
+    path = _recent_clips.get(digest)
+    reused = path is not None and path.exists()
+    if reused:
+        os.utime(path)
+        file_png = path.read_bytes()
     else:
-        out_path.unlink(missing_ok=True)
+        file_png = clip_to_png(clip)
+        path = save_clip(file_png)
+        if MIRROR_DEST:
+            _mirror_queue.put(path)
+    remember_clip(digest, path)
+
+    # Apps that take an image get the original pixels. Only the file is downscaled.
+    formats = dict(clip)
+    if png_size(file_png) == BmpImagePlugin.DibImageFile(io.BytesIO(clip[win32con.CF_DIB])).size:
+        formats.setdefault(win32clipboard.RegisterClipboardFormat("PNG"), file_png)
+    formats[win32con.CF_HDROP] = build_hdrop([path])
+    formats[win32con.CF_UNICODETEXT] = path_text([path])
+
+    if being_fought(digest):
+        log(f"handle_clip: another program keeps replacing the clipboard, left it alone for {path.name}")
+        return
+    if not open_clipboard_with_retry(hwnd):
+        log(f"handle_clip: failed to open the clipboard to publish {path.name}")
+        return
+    try:
+        if ctypes.windll.user32.GetClipboardSequenceNumber() != seq_before:
+            log(f"handle_clip: clipboard changed meanwhile, kept {path.name}")
+            return
+        set_clipboard(formats)
+    finally:
+        win32clipboard.CloseClipboard()
+    how = "re-used" if reused else "saved"
+    log(f"handle_clip: {how} and re-set clipboard for {path} ({elapsed_ms(start)} ms)")
+    maybe_trim_log()
+
+
+def last_batch(clips, gap=BATCH_GAP_SECONDS):
+    """The newest run of clips taken less than `gap` seconds apart, oldest first.
+
+    `clips` is a list of (mtime, path).
+    """
+    batch = []
+    for mtime, path in sorted(clips, reverse=True):
+        if batch and batch[-1][0] - mtime > gap:
+            break
+        batch.append((mtime, path))
+    return [path for _, path in reversed(batch)]
+
+
+def handle_batch_key(hwnd):
+    paths = last_batch([(p.stat().st_mtime, p) for p in CLIPS_DIR.glob("clip_*.png")])
+    if not paths:
+        log("batch: no clips yet")
+        return
+    if not open_clipboard_with_retry(hwnd):
+        log("batch: failed to open the clipboard")
+        return
+    try:
+        set_clipboard({win32con.CF_HDROP: build_hdrop(paths), win32con.CF_UNICODETEXT: path_text(paths)})
+    finally:
+        win32clipboard.CloseClipboard()
+    log(f"batch: {len(paths)} clips on the clipboard")
+
+
+def parse_hotkey(text):
+    """'win+shift+a' -> (modifiers, virtual key code)"""
+    mods = {"alt": 1, "ctrl": 2, "shift": 4, "win": 8}
+    *names, key = text.lower().split("+")
+    if len(key) != 1 or not key.isalnum() or not names:
+        raise ValueError(f"bad hotkey {text!r}, expected something like win+shift+a")
+    return sum(mods[n] for n in set(names)), ord(key.upper())
+
+
+def register_batch_key(hwnd):
+    if not BATCH_KEY:
+        return
+    try:
+        mods, key = parse_hotkey(BATCH_KEY)
+    except (ValueError, KeyError) as e:
+        log(f"main: failed to read PASTE_ANYWHERE_BATCH_KEY: {e}")
+        return
+    if not ctypes.windll.user32.RegisterHotKey(hwnd, BATCH_HOTKEY_ID, mods | 0x4000, key):
+        log(f"main: failed to register {BATCH_KEY}, another program uses it")
+        return
+    log(f"main: {BATCH_KEY} collects the last run of clips")
 
 
 def wndproc(hwnd, msg, wparam, lparam):
-    if msg == 0x031D:
+    if msg in (WM_CLIPBOARDUPDATE, WM_HOTKEY):
         try:
-            handle_clip()
-        except Exception as e:
-            log(f"wndproc: unhandled error in handle_clip: {e}")
+            if msg == WM_HOTKEY:
+                handle_batch_key(hwnd)
+            else:
+                handle_clip(hwnd)
+        except Exception:
+            log(f"wndproc: unhandled error: {traceback.format_exc()}")
         return 0
     if msg == win32con.WM_DESTROY:
         win32gui.PostQuitMessage(0)
@@ -466,8 +656,10 @@ def main():
             return
 
         log("main: paste-anywhere started")
+        register_batch_key(hwnd)
         if MIRROR_DEST:
             log(f"main: mirroring clips to {MIRROR_DEST}")
+            threading.Thread(target=mirror_worker, daemon=True).start()
         win32gui.PumpMessages()
     except Exception:
         log(f"main: unhandled exception, exiting:\n{traceback.format_exc()}")
